@@ -109,6 +109,13 @@ NOTE: for changes to take effect, you'll need to source again your `.tmux.conf` 
 * [@thumbs-multi-fg-color](#thumbs-multi-fg-color)
 * [@thumbs-multi-bg-color](#thumbs-multi-bg-color)
 * [@thumbs-contrast](#thumbs-contrast)
+* [@thumbs-style](#thumbs-style)
+* [@thumbs-underline](#thumbs-underline)
+* [@thumbs-underline-color](#thumbs-underline-color)
+* [@thumbs-hint-bold](#thumbs-hint-bold)
+* [@thumbs-no-initial-select](#thumbs-no-initial-select)
+* [@thumbs-no-default-patterns](#thumbs-no-default-patterns)
+* [@thumbs-popup](#thumbs-popup)
 * [@thumbs-osc52](#thumbs-osc52)
 
 ### @thumbs-key
@@ -386,6 +393,60 @@ For example:
 set -g @thumbs-contrast 1
 ```
 
+### @thumbs-style
+
+`default: default`
+
+Set to `foot` for a [foot](https://codeberg.org/dnkl/foot)-inspired URL/regex-launch UI: preserves original terminal colors at full brightness on matches, underlines matches in yellow, subtly dims non-matched text with faint, renders bold black-on-yellow jump labels, uses the `foot` alphabet (`sadfjklewcmpgh`), and hides the selection highlight until navigating with arrow keys or Tab. Any individual `@thumbs-*` option overrides the preset.
+
+```
+set -g @thumbs-style foot
+```
+
+### @thumbs-underline
+
+`default: off`
+
+Underline matched text. Supported values: `1` / `single`, `double`, `curly`, `dotted`, `dashed`, or `0` / `none`.
+
+```
+set -g @thumbs-underline single
+```
+
+### @thumbs-underline-color
+
+`default: none`
+
+Set the underline color (ANSI SGR 58) for matched text when `@thumbs-underline` is enabled. Accepts named colors, ANSI 256 values, or `#RRGGBB`.
+
+```
+set -g @thumbs-underline-color yellow
+```
+
+### @thumbs-hint-bold
+
+`default: 1`
+
+Render hint jump labels in bold for quick visual scanning. Set to `0` to disable.
+
+### @thumbs-no-initial-select
+
+`default: 0`
+
+When set to `1`, only highlight the active selection once you press arrow keys or `Tab` / `Shift+Tab`.
+
+### @thumbs-no-default-patterns
+
+`default: 0`
+
+When set to `1`, disable all built-in patterns and match only custom `@thumbs-regexp-*` (or CLI `--regexp`) patterns. Useful for foot-style dedicated `regex-launch` keybindings.
+
+### @thumbs-popup
+
+`default: 1`
+
+On tmux 3.2+, renders the picker inside a borderless `display-popup` overlay directly over the active pane (no `new-window`, no `swap-pane`, no zoom toggle, and direct `execvp` without `/bin/sh`). Automatically falls back to `swap-pane` on older tmux versions; set to `0` to force `swap-pane`.
+
 ### @thumbs-osc52
 
 `default: 0`
@@ -411,6 +472,9 @@ This is the list of predefined colors:
 - cyan
 - white
 - default
+- preserve (for `@thumbs-fg-color`: keep original terminal colors on matched text, un-dimmed)
+
+Bright ANSI variants (`bright-black`/`gray`, `bright-red`, `bright-green`, `bright-yellow`, `bright-blue`, `bright-magenta`, `bright-cyan`, `bright-white`) and 256-color values (`0`-`255` or `colorN`) are also supported.
 
 There is also support for using hex colors in the form of `#RRGGBB`.
 
@@ -420,6 +484,8 @@ This is the list of available alphabets:
 
 - `numeric`: 1234567890
 - `abcd`: abcd
+- `foot`: sadfjklewcmpgh
+- `custom:<letters>`: any custom hint letter sequence (e.g. `custom:sadfjklewcmpghio`)
 - `qwerty`: asdfqwerzxcvjklmiuopghtybn
 - `qwerty-homerow`: asdfjklgh
 - `qwerty-left-hand`: asdfqwerzcxv

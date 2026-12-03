@@ -1,8 +1,7 @@
-use std::collections::HashMap;
-
-const ALPHABETS: [(&'static str, &'static str); 22] = [
+const ALPHABETS: [(&'static str, &'static str); 23] = [
   ("numeric", "1234567890"),
   ("abcd", "abcd"),
+  ("foot", "sadfjklewcmpgh"),
   ("qwerty", "asdfqwerzxcvjklmiuopghtybn"),
   ("qwerty-homerow", "asdfjklgh"),
   ("qwerty-left-hand", "asdfqwerzcxv"),
@@ -35,43 +34,56 @@ impl<'a> Alphabet<'a> {
   }
 
   pub fn hints(&self, matches: usize) -> Vec<String> {
-    let letters: Vec<String> = self.letters.chars().map(|s| s.to_string()).collect();
-
-    let mut expansion = letters.clone();
-    let mut expanded: Vec<String> = Vec::new();
-
-    loop {
-      if expansion.len() + expanded.len() >= matches {
-        break;
-      }
-      if expansion.is_empty() {
-        break;
-      }
-
-      let prefix = expansion.pop().expect("Ouch!");
-      let sub_expansion: Vec<String> = letters
-        .iter()
-        .take(matches - expansion.len() - expanded.len())
-        .map(|s| prefix.clone() + s)
-        .collect();
-
-      expanded.splice(0..0, sub_expansion);
+    if matches == 0 {
+      return Vec::new();
     }
 
-    expansion = expansion.iter().take(matches - expanded.len()).cloned().collect();
-    expansion.append(&mut expanded);
+    let letters: Vec<char> = self.letters.chars().collect();
+    let mut expansion: Vec<String> = letters.iter().map(|c| c.to_string()).collect();
+    let mut expanded_chunks: Vec<Vec<String>> = Vec::new();
+    let mut expanded_len: usize = 0;
+
+    while expansion.len() + expanded_len < matches {
+      let prefix = match expansion.pop() {
+        Some(p) => p,
+        None => break,
+      };
+      let take_n = (matches - expansion.len() - expanded_len).min(letters.len());
+      let mut sub = Vec::with_capacity(take_n);
+      for &ch in letters.iter().take(take_n) {
+        let mut s = String::with_capacity(prefix.len() + ch.len_utf8());
+        s.push_str(&prefix);
+        s.push(ch);
+        sub.push(s);
+      }
+      expanded_len += sub.len();
+      expanded_chunks.push(sub);
+    }
+
+    let keep = matches.saturating_sub(expanded_len);
+    expansion.truncate(keep);
+    expansion.reserve(expanded_len);
+    for mut chunk in expanded_chunks.into_iter().rev() {
+      expansion.append(&mut chunk);
+    }
     expansion
   }
 }
 
-pub fn get_alphabet(alphabet_name: &str) -> Alphabet<'_> {
-  let alphabets: HashMap<&str, &str> = ALPHABETS.iter().cloned().collect();
+pub fn get_alphabet<'a>(alphabet_name: &'a str) -> Alphabet<'a> {
+  if let Some(custom) = alphabet_name.strip_prefix("custom:") {
+    if !custom.is_empty() {
+      return Alphabet::new(custom);
+    }
+  }
 
-  alphabets
-    .get(alphabet_name)
-    .expect(format!("Unknown alphabet: {}", alphabet_name).as_str()); // FIXME
+  for &(name, letters) in &ALPHABETS {
+    if name == alphabet_name {
+      return Alphabet::new(letters);
+    }
+  }
 
-  Alphabet::new(alphabets[alphabet_name])
+  panic!("Unknown alphabet: {}", alphabet_name);
 }
 
 #[cfg(test)]
@@ -104,5 +116,14 @@ mod tests {
     let alphabet = Alphabet::new("ab");
     let hints = alphabet.hints(8);
     assert_eq!(hints, ["aa", "ab", "ba", "bb"]);
+  }
+
+  #[test]
+  fn foot_and_custom_alphabets() {
+    let foot = get_alphabet("foot");
+    assert_eq!(foot.hints(4), ["s", "a", "d", "f"]);
+
+    let custom = get_alphabet("custom:xyz");
+    assert_eq!(custom.hints(2), ["x", "y"]);
   }
 }

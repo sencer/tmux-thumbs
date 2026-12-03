@@ -1,29 +1,17 @@
 use regex::Regex;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::OnceLock;
 
-lazy_static! {
-  pub(crate) static ref ANSI_RE: Regex = Regex::new(
-    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9:;<=>?]*[ -/]*[@-~]|[ -/]+[0-~]|[0-~])"
-  )
-  .unwrap();
-  static ref COMPILED_EXCLUDE_PATTERNS: Vec<(&'static str, Regex)> = EXCLUDE_PATTERNS
-    .iter()
-    .map(|tuple| (tuple.0, Regex::new(tuple.1).unwrap()))
-    .collect();
-  static ref COMPILED_PATTERNS: Vec<(&'static str, Regex)> = PATTERNS
-    .iter()
-    .map(|tuple| (tuple.0, Regex::new(tuple.1).unwrap()))
-    .collect();
-}
+use crate::ansi;
 
 #[cfg(test)]
 pub fn visual_width(s: &str) -> usize {
   let mut width = 0;
   let mut last_end = 0;
-  for m in ANSI_RE.find_iter(s) {
-    width = add_segment_width(&s[last_end..m.start()], width);
-    last_end = m.end();
+  for (start, end) in ansi::find_iter(s) {
+    width = add_segment_width(&s[last_end..start], width);
+    last_end = end;
   }
   add_segment_width(&s[last_end..], width)
 }
@@ -39,31 +27,98 @@ fn add_segment_width(segment: &str, mut width: usize) -> usize {
   width
 }
 
-const EXCLUDE_PATTERNS: [(&'static str, &'static str); 0] = [];
+struct BuiltinPattern {
+  name: &'static str,
+  regex_str: &'static str,
+  /// Cheap literal precheck: if this returns `false`, the regex cannot match `text`
+  /// and we skip both compiling and running it.
+  precheck: fn(&str) -> bool,
+}
 
-const PATTERNS: [(&'static str, &'static str); 15] = [
-  ("markdown_url", r"\[[^]]*\]\(([^)]+)\)"),
-  (
-    "url",
-    r#"(?P<match>(https?://|git@|git://|ssh://|ftp://|file:///)[^ \n<>"']+)"#,
-  ),
-  (
-    "diff_summary",
-    r"diff --git a/([.\w\-@~\[\]]+?/[.\w\-@\[\]]++) b/([.\w\-@~\[\]]+?/[.\w\-@\[\]]++)",
-  ),
-  ("diff_a", r"--- a/([^ \n]+)"),
-  ("diff_b", r"\+\+\+ b/([^ \n]+)"),
-  ("docker", r"sha256:([0-9a-f]{64})"),
-  ("path", r"(?P<match>([.\w\-@$~\[\]]+)?(/[.\w\-@$\[\]]+)+)"),
-  ("color", r"#[0-9a-fA-F]{6}"),
-  ("uid", r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
-  ("ipfs", r"Qm[0-9a-zA-Z]{44}"),
-  ("sha", r"[0-9a-f]{7,40}"),
-  ("ip", r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}"),
-  ("ipv6", r"[a-fA-F0-9:]+:+[a-fA-F0-9:]+[%\w\d]+"),
-  ("address", r"0x[0-9a-fA-F]+"),
-  ("number", r"[0-9]{4,}"),
+const BUILTIN_PATTERNS: [BuiltinPattern; 15] = [
+  BuiltinPattern {
+    name: "markdown_url",
+    regex_str: r"\[[^]]*\]\(([^)]+)\)",
+    precheck: |s| s.contains("]("),
+  },
+  BuiltinPattern {
+    name: "url",
+    regex_str: r#"(?:https?://|git@|git://|ssh://|ftp://|file:///)[^ \n<>"'`]+"#,
+    precheck: |s| s.contains("://") || s.contains("git@"),
+  },
+  BuiltinPattern {
+    name: "diff_summary",
+    regex_str: r"diff --git a/([.\w\-@~\[\]]+?/[.\w\-@\[\]]++) b/([.\w\-@~\[\]]+?/[.\w\-@\[\]]++)",
+    precheck: |s| s.contains("diff --git a/"),
+  },
+  BuiltinPattern {
+    name: "diff_a",
+    regex_str: r"--- a/([^ \n]+)",
+    precheck: |s| s.contains("--- a/"),
+  },
+  BuiltinPattern {
+    name: "diff_b",
+    regex_str: r"\+\+\+ b/([^ \n]+)",
+    precheck: |s| s.contains("+++ b/"),
+  },
+  BuiltinPattern {
+    name: "docker",
+    regex_str: r"sha256:([0-9a-f]{64})",
+    precheck: |s| s.contains("sha256:"),
+  },
+  BuiltinPattern {
+    name: "path",
+    regex_str: r"(?:[.\w\-@$~\[\]]+)?(?:/[.\w\-@$\[\]]+)+",
+    precheck: |s| s.contains('/'),
+  },
+  BuiltinPattern {
+    name: "color",
+    regex_str: r"#[0-9a-fA-F]{6}",
+    precheck: |s| s.contains('#'),
+  },
+  BuiltinPattern {
+    name: "uid",
+    regex_str: r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+    precheck: |s| s.contains('-'),
+  },
+  BuiltinPattern {
+    name: "ipfs",
+    regex_str: r"Qm[0-9a-zA-Z]{44}",
+    precheck: |s| s.contains("Qm"),
+  },
+  BuiltinPattern {
+    name: "sha",
+    regex_str: r"[0-9a-f]{7,40}",
+    precheck: |_| true,
+  },
+  BuiltinPattern {
+    name: "ip",
+    regex_str: r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}",
+    precheck: |s| s.contains('.'),
+  },
+  BuiltinPattern {
+    name: "ipv6",
+    regex_str: r"[a-fA-F0-9:]+:+[a-fA-F0-9:]+[%\w\d]+",
+    precheck: |s| s.contains(':'),
+  },
+  BuiltinPattern {
+    name: "address",
+    regex_str: r"0x[0-9a-fA-F]+",
+    precheck: |s| s.contains("0x"),
+  },
+  BuiltinPattern {
+    name: "number",
+    regex_str: r"[0-9]{4,}",
+    precheck: |_| true,
+  },
 ];
+
+static BUILTIN_REGEX_CACHE: [OnceLock<Regex>; 15] = [const { OnceLock::new() }; 15];
+
+#[inline]
+fn get_builtin_regex(idx: usize) -> &'static Regex {
+  BUILTIN_REGEX_CACHE[idx].get_or_init(|| Regex::new(BUILTIN_PATTERNS[idx].regex_str).unwrap())
+}
 
 #[derive(Clone)]
 pub struct Match<'a> {
@@ -85,7 +140,7 @@ impl<'a> fmt::Debug for Match<'a> {
       self.visual_x,
       self.pattern,
       self.text,
-      self.hint.clone().unwrap_or("<undefined>".to_string())
+      self.hint.as_deref().unwrap_or("<undefined>")
     )
   }
 }
@@ -180,65 +235,42 @@ impl<'a> State<'a> {
     let total_bytes: usize = lines.iter().map(|l| l.len()).sum();
     let mut j = String::with_capacity(total_bytes + lines.len());
     let mut map = Vec::with_capacity(total_bytes + lines.len());
-
-    struct LineMeta {
-      ansi_spans: Vec<(usize, usize)>,
-    }
-
-    let mut metas = Vec::with_capacity(lines.len());
     let mut line_widths = Vec::with_capacity(lines.len());
 
-    for v_line in lines.iter() {
-      let mut ansi_spans = Vec::new();
-      let mut total_width = 0;
-
-      let mut process_segment = |segment: &str| {
-        let mut iter = segment.char_indices().peekable();
-        while let Some((byte_offset, ch)) = iter.next() {
-          let ch_width = if ch == '\t' {
-            tab_stops.tab_width_at(total_width)
-          } else if let Some(&(_, '\u{fe0f}')) = iter.peek() {
-            let (fe0f_offset, _) = iter.next().unwrap();
-            let end_offset = fe0f_offset + '\u{fe0f}'.len_utf8();
-            unicode_width::UnicodeWidthStr::width(&segment[byte_offset..end_offset])
-          } else {
-            unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
-          };
-          total_width += ch_width;
-        }
-      };
-
-      let mut last_end = 0;
-      for m in ANSI_RE.find_iter(v_line) {
-        process_segment(&v_line[last_end..m.start()]);
-        ansi_spans.push((m.start(), m.end()));
-        last_end = m.end();
-      }
-      process_segment(&v_line[last_end..]);
-
-      line_widths.push(total_width);
-      metas.push(LineMeta { ansi_spans });
-    }
-
+    // Single pass: strip ANSI escapes via byte-level scanner, compute visual widths,
+    // and populate `j` + byte-to-(line, char, visual_col) `map` simultaneously.
     for (v_line_index, v_line) in lines.iter().enumerate() {
-      let meta = &metas[v_line_index];
-
-      let mut char_count = 0;
-      let mut visual_col = 0;
-      let mut last_end = 0;
+      let mut char_count = 0usize;
+      let mut visual_col = 0usize;
+      let mut last_end = 0usize;
+      let line_i32 = v_line_index as i32;
 
       let push_text_segment = |segment: &str,
                                char_count: &mut usize,
                                visual_col: &mut usize,
                                j: &mut String,
                                map: &mut Vec<(i32, i32, usize)>| {
+        if segment.is_empty() {
+          return;
+        }
+        // Fast path for pure ASCII printable segments (no tabs, no multibyte chars)
+        if segment.is_ascii() && !segment.as_bytes().iter().any(|&b| b < 0x20 || b == 0x7f) {
+          j.push_str(segment);
+          let len = segment.len();
+          map.reserve(len);
+          for _ in 0..len {
+            map.push((line_i32, *char_count as i32, *visual_col));
+            *char_count += 1;
+            *visual_col += 1;
+          }
+          return;
+        }
+
         let mut iter = segment.char_indices().peekable();
         while let Some((byte_offset, ch)) = iter.next() {
           if ch == '\t' {
             let w = tab_stops.tab_width_at(*visual_col);
-            for _ in 0..ch.len_utf8() {
-              map.push((v_line_index as i32, *char_count as i32, *visual_col));
-            }
+            map.push((line_i32, *char_count as i32, *visual_col));
             j.push(ch);
             *char_count += 1;
             *visual_col += w;
@@ -246,14 +278,14 @@ impl<'a> State<'a> {
             let end_offset = fe0f_offset + '\u{fe0f}'.len_utf8();
             let w = unicode_width::UnicodeWidthStr::width(&segment[byte_offset..end_offset]);
             for _ in 0..ch.len_utf8() {
-              map.push((v_line_index as i32, *char_count as i32, *visual_col));
+              map.push((line_i32, *char_count as i32, *visual_col));
             }
             j.push(ch);
             *char_count += 1;
 
             iter.next();
             for _ in 0..'\u{fe0f}'.len_utf8() {
-              map.push((v_line_index as i32, *char_count as i32, *visual_col));
+              map.push((line_i32, *char_count as i32, *visual_col));
             }
             j.push('\u{fe0f}');
             *char_count += 1;
@@ -261,7 +293,7 @@ impl<'a> State<'a> {
           } else {
             let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
             for _ in 0..ch.len_utf8() {
-              map.push((v_line_index as i32, *char_count as i32, *visual_col));
+              map.push((line_i32, *char_count as i32, *visual_col));
             }
             j.push(ch);
             *char_count += 1;
@@ -270,7 +302,7 @@ impl<'a> State<'a> {
         }
       };
 
-      for &(span_start, span_end) in &meta.ansi_spans {
+      for (span_start, span_end) in ansi::find_iter(v_line) {
         push_text_segment(
           &v_line[last_end..span_start],
           &mut char_count,
@@ -283,8 +315,9 @@ impl<'a> State<'a> {
       }
       push_text_segment(&v_line[last_end..], &mut char_count, &mut visual_col, &mut j, &mut map);
 
+      line_widths.push(visual_col);
       j.push('\n');
-      map.push((v_line_index as i32, char_count as i32, visual_col));
+      map.push((line_i32, char_count as i32, visual_col));
     }
 
     State {
@@ -298,7 +331,12 @@ impl<'a> State<'a> {
     }
   }
 
+  #[allow(dead_code)]
   pub fn matches(&'a self, reverse: bool, unique: bool) -> Vec<Match<'a>> {
+    self.matches_with_options(reverse, unique, false)
+  }
+
+  pub fn matches_with_options(&'a self, reverse: bool, unique: bool, no_default_patterns: bool) -> Vec<Match<'a>> {
     let mut matches = Vec::new();
 
     let custom_patterns = self
@@ -306,13 +344,6 @@ impl<'a> State<'a> {
       .iter()
       .map(|regexp| ("custom", Regex::new(regexp).expect("Invalid custom regexp")))
       .collect::<Vec<_>>();
-
-    let all_patterns: Vec<(&str, &Regex)> = COMPILED_EXCLUDE_PATTERNS
-      .iter()
-      .map(|(name, re)| (*name, re))
-      .chain(custom_patterns.iter().map(|(name, re)| (*name, re)))
-      .chain(COMPILED_PATTERNS.iter().map(|(name, re)| (*name, re)))
-      .collect();
 
     struct RawMatch<'a, 'b> {
       start: usize,
@@ -324,16 +355,40 @@ impl<'a> State<'a> {
     }
 
     let mut raw_matches = Vec::new();
-    for (priority, &(name, pattern)) in all_patterns.iter().enumerate() {
+    let mut priority = 0usize;
+
+    for (name, pattern) in &custom_patterns {
       for m in pattern.find_iter(&self.j) {
         raw_matches.push(RawMatch {
           start: m.start(),
           end: m.end(),
-          pattern_name: name,
+          pattern_name: *name,
           pattern,
           text: m.as_str(),
           priority,
         });
+      }
+      priority += 1;
+    }
+
+    if !no_default_patterns {
+      for (idx, bp) in BUILTIN_PATTERNS.iter().enumerate() {
+        if !(bp.precheck)(&self.j) {
+          priority += 1;
+          continue;
+        }
+        let pattern = get_builtin_regex(idx);
+        for m in pattern.find_iter(&self.j) {
+          raw_matches.push(RawMatch {
+            start: m.start(),
+            end: m.end(),
+            pattern_name: bp.name,
+            pattern,
+            text: m.as_str(),
+            priority,
+          });
+        }
+        priority += 1;
       }
     }
 
@@ -376,6 +431,9 @@ impl<'a> State<'a> {
           } else {
             *subtext
           };
+          if subtext.is_empty() {
+            continue;
+          }
           let j_match_start = rm.start + *substart;
 
           if j_match_start < self.map.len() {
@@ -407,20 +465,20 @@ impl<'a> State<'a> {
     }
 
     if unique {
-      let mut previous: HashMap<&str, String> = HashMap::new();
+      let mut previous: HashMap<&str, String> = HashMap::with_capacity(matches.len());
 
       for mat in &mut matches {
         if let Some(previous_hint) = previous.get(mat.text) {
           mat.hint = Some(previous_hint.clone());
         } else if let Some(hint) = hints.pop() {
-          mat.hint = Some(hint.to_string());
-          previous.insert(mat.text, hint.to_string());
+          previous.insert(mat.text, hint.clone());
+          mat.hint = Some(hint);
         }
       }
     } else {
       for mat in &mut matches {
         if let Some(hint) = hints.pop() {
-          mat.hint = Some(hint.to_string());
+          mat.hint = Some(hint);
         }
       }
     }
@@ -649,6 +707,18 @@ mod tests {
   }
 
   #[test]
+  fn match_no_default_patterns() {
+    let lines = split("127.0.0.1 99999 go/my-doc https://example.com");
+    let custom = vec![r"(?:https?://\S+|go/[a-zA-Z0-9._-]+)"];
+    let state = State::new(&lines, "abcd", &custom);
+    let results = state.matches_with_options(false, false, true);
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].text, "go/my-doc");
+    assert_eq!(results[1].text, "https://example.com");
+  }
+
+  #[test]
   fn match_addresses() {
     let lines = split("Lorem 0xfd70b5695 0x5246ddf lorem\n Lorem 0x973113tlorem");
     let custom = [].to_vec();
@@ -733,6 +803,7 @@ mod tests {
     assert_eq!(results.get(0).unwrap().text, "samples/test1");
     assert_eq!(results.get(1).unwrap().text, "samples/test2");
   }
+
   #[test]
   fn priority() {
     let lines = split("Lorem [link](http://foo.bar) ipsum CUSTOM-52463 lorem ISSUE-123 lorem\nLorem /var/fd70b569/9999.log 52463 lorem\n Lorem 973113 lorem 123e4567-e89b-12d3-a456-426655440000 lorem 8888 lorem\n  https://crates.io/23456/fd70b569 lorem");
@@ -828,7 +899,6 @@ mod tests {
 
   #[test]
   fn no_false_positive_line_wrap() {
-    // Two short lines where line 0 is the longest line and ends with a path, and line 1 starts at col 0
     let lines = split("check /usr/local/bin\n/var/log/syslog");
     let custom = [].to_vec();
     let state = State::new(&lines, "abcd", &custom);

@@ -1,9 +1,15 @@
+mod ansi;
+
+use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, Command};
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 trait Executor {
   fn execute(&mut self, args: Vec<String>) -> String;
+  fn execute_with_stderr(&mut self, args: Vec<String>) -> (bool, String, String) {
+    (true, self.execute(args), String::new())
+  }
   #[allow(dead_code)]
   fn last_executed(&self) -> Option<Vec<String>>;
 }
@@ -20,16 +26,22 @@ impl RealShell {
 
 impl Executor for RealShell {
   fn execute(&mut self, args: Vec<String>) -> String {
+    self.execute_with_stderr(args).1
+  }
+
+  fn execute_with_stderr(&mut self, args: Vec<String>) -> (bool, String, String) {
     let execution = std::process::Command::new(args[0].as_str())
       .args(&args[1..])
       .output()
       .expect("Couldn't run it");
 
+    let success = execution.status.success();
     self.executed = Some(args);
 
     let output: String = String::from_utf8_lossy(&execution.stdout).into();
+    let stderr: String = String::from_utf8_lossy(&execution.stderr).into();
 
-    output.trim_end().to_string()
+    (success, output.trim_end().to_string(), stderr.trim_end().to_string())
   }
 
   fn last_executed(&self) -> Option<Vec<String>> {
@@ -122,50 +134,21 @@ fn trim_captured_line(line: &str) -> String {
           i += 1;
           if final_byte == b'm' {
             let params = &line[params_start..i - 1];
-            let tokens: Vec<&str> = params.split(';').collect();
-            let mut t = 0;
-            while t < tokens.len() {
-              let code = tokens[t].split(':').next().unwrap_or("");
-              if code == "38" || code == "58" {
-                if !tokens[t].contains(':') {
-                  match tokens.get(t + 1).copied() {
-                    Some("5") => {
-                      t += 3;
-                      continue;
-                    }
-                    Some("2") => {
-                      t += 5;
-                      continue;
-                    }
-                    _ => {}
-                  }
-                }
-              } else if code == "48" {
+            ansi::for_each_sgr_param(params, |code, _full| {
+              if code == "48" {
                 has_active_bg = true;
-                if !tokens[t].contains(':') {
-                  match tokens.get(t + 1).copied() {
-                    Some("5") => {
-                      t += 3;
-                      continue;
-                    }
-                    Some("2") => {
-                      t += 5;
-                      continue;
-                    }
-                    _ => {}
-                  }
-                }
+              } else if code == "38" || code == "58" {
+                // Extended fg/underline color already consumed by for_each_sgr_param
+              } else if code.is_empty() {
+                has_active_bg = false;
               } else if let Ok(n) = code.parse::<u16>() {
                 if n == 0 || n == 27 || n == 49 {
                   has_active_bg = false;
                 } else if n == 7 || (40..=47).contains(&n) || (100..=107).contains(&n) {
                   has_active_bg = true;
                 }
-              } else if code.is_empty() {
-                has_active_bg = false;
               }
-              t += 1;
-            }
+            });
             if last_meaningful_end > 0 && last_meaningful_end == start && !has_active_bg {
               last_meaningful_end = i;
               ended_with_sgr = true;
@@ -222,6 +205,27 @@ fn trim_captured_line(line: &str) -> String {
   out
 }
 
+#[derive(Default, Clone)]
+pub struct CliOverrides {
+  pub command_set: bool,
+  pub upcase_command_set: bool,
+  pub multi_command_set: bool,
+  pub style: Option<String>,
+  pub alphabet: Option<String>,
+  pub position: Option<String>,
+  pub fg_color: Option<String>,
+  pub bg_color: Option<String>,
+  pub hint_fg_color: Option<String>,
+  pub hint_bg_color: Option<String>,
+  pub underline: Option<String>,
+  pub underline_color: Option<String>,
+  pub no_default_patterns: bool,
+  pub no_initial_select: bool,
+  pub no_hint_bold: bool,
+  pub no_popup: bool,
+  pub regexps: Vec<String>,
+}
+
 pub struct Swapper<'a> {
   executor: Box<&'a mut dyn Executor>,
   dir: String,
@@ -229,6 +233,7 @@ pub struct Swapper<'a> {
   upcase_command: String,
   multi_command: String,
   osc52: bool,
+  overrides: CliOverrides,
   active_pane_id: Option<String>,
   active_pane_height: Option<i32>,
   active_pane_width: Option<i32>,
@@ -239,9 +244,15 @@ pub struct Swapper<'a> {
   thumbs_pane_id: Option<String>,
   content: Option<String>,
   signal: String,
+  captured_log_path: String,
+  tmp_last_path: String,
+  ready_path: String,
+  prepared_args: Option<Vec<String>>,
+  use_popup: bool,
 }
 
 impl<'a> Swapper<'a> {
+  #[cfg(test)]
   fn new(
     executor: Box<&'a mut dyn Executor>,
     dir: String,
@@ -250,11 +261,36 @@ impl<'a> Swapper<'a> {
     multi_command: String,
     osc52: bool,
   ) -> Swapper<'a> {
+    Self::new_with_overrides(
+      executor,
+      dir,
+      command,
+      upcase_command,
+      multi_command,
+      osc52,
+      CliOverrides::default(),
+    )
+  }
+
+  fn new_with_overrides(
+    executor: Box<&'a mut dyn Executor>,
+    dir: String,
+    command: String,
+    upcase_command: String,
+    multi_command: String,
+    osc52: bool,
+    overrides: CliOverrides,
+  ) -> Swapper<'a> {
     let since_the_epoch = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .expect("Time went backwards");
-    let signal = format!("thumbs-finished-{}", since_the_epoch.as_secs());
+    let pid = std::process::id();
+    let signal = format!("thumbs-finished-{}-{}", pid, since_the_epoch.as_nanos());
+    let captured_log_path = user_tmp_path("thumbs-captured", &format!("-{}.log", pid));
+    let tmp_last_path = user_tmp_path("thumbs-last", &format!("-{}", pid));
+    let ready_path = user_tmp_path("thumbs-ready", &format!("-{}", pid));
 
+    let use_popup = !overrides.no_popup;
     Swapper {
       executor,
       dir,
@@ -262,6 +298,7 @@ impl<'a> Swapper<'a> {
       upcase_command,
       multi_command,
       osc52,
+      overrides,
       active_pane_id: None,
       active_pane_height: None,
       active_pane_width: None,
@@ -272,6 +309,11 @@ impl<'a> Swapper<'a> {
       thumbs_pane_id: None,
       content: None,
       signal,
+      captured_log_path,
+      tmp_last_path,
+      ready_path,
+      prepared_args: None,
+      use_popup,
     }
   }
 
@@ -345,50 +387,183 @@ impl<'a> Swapper<'a> {
     true
   }
 
-  pub fn execute_thumbs(&mut self) {
+  fn prepare_thumbs_invocation(&mut self) -> Vec<String> {
+    if let Some(ref args) = self.prepared_args {
+      return args.clone();
+    }
+
     let options = self.read_options();
     let lines: Vec<&str> = options.split('\n').collect();
 
-    let mut args = Vec::new();
+    let cli_style_override = self.overrides.style.is_some();
+    let cli_exclusive_regexps = self.overrides.no_default_patterns && !self.overrides.regexps.is_empty();
+
+    let mut raw_args: Vec<String> = Vec::new();
 
     for line in lines {
       if let Some((name, value)) = parse_option_line(line) {
         match name.as_str() {
-          "command" => self.command = value,
-          "upcase-command" => self.upcase_command = value,
-          "multi-command" => self.multi_command = value,
-          "osc52" => self.osc52 = value == "1" || value == "true",
-          "reverse" | "unique" | "contrast" | "faint" => {
-            if value == "1" || value == "true" {
-              args.push(format!("--{}", name));
+          "command" => {
+            if !self.overrides.command_set {
+              self.command = value;
             }
           }
-          "alphabet" | "position" | "fg-color" | "bg-color" | "alt-bg-color" | "dim-color" | "hint-bg-color"
-          | "hint-fg-color" | "select-fg-color" | "select-bg-color" | "multi-fg-color" | "multi-bg-color" => {
-            args.push(format!("--{}", name));
-            args.push(shell_quote(&value));
+          "upcase-command" => {
+            if !self.overrides.upcase_command_set {
+              self.upcase_command = value;
+            }
           }
-          "tab-width" => {
-            args.push(format!("--{}", name));
-            args.push(shell_quote(&value));
+          "multi-command" => {
+            if !self.overrides.multi_command_set {
+              self.multi_command = value;
+            }
+          }
+          "osc52" => self.osc52 = value == "1" || value == "true",
+          "popup" => {
+            if !self.overrides.no_popup {
+              self.use_popup = value != "0" && value != "false";
+            }
+          }
+          "reverse"
+          | "unique"
+          | "contrast"
+          | "faint"
+          | "no-default-patterns"
+          | "no-initial-select"
+          | "no-hint-bold" => {
+            if value == "1" || value == "true" {
+              raw_args.push(format!("--{}", name));
+            }
+          }
+          "hint-bold" => {
+            if value == "0" || value == "false" {
+              raw_args.push("--no-hint-bold".to_string());
+            }
+          }
+          "underline" => {
+            if !cli_style_override && self.overrides.underline.is_none() {
+              raw_args.push("--underline".to_string());
+              raw_args.push(value);
+            }
+          }
+          "style" => {
+            if !cli_style_override {
+              raw_args.push("--style".to_string());
+              raw_args.push(value);
+            }
+          }
+          "alphabet" => {
+            if self.overrides.alphabet.is_none() {
+              raw_args.push("--alphabet".to_string());
+              raw_args.push(value);
+            }
+          }
+          "position" => {
+            if !cli_style_override && self.overrides.position.is_none() {
+              raw_args.push("--position".to_string());
+              raw_args.push(value);
+            }
+          }
+          "fg-color" | "bg-color" | "alt-bg-color" | "dim-color" | "hint-bg-color" | "hint-fg-color"
+          | "underline-color" => {
+            if !cli_style_override {
+              let overridden = match name.as_str() {
+                "fg-color" => self.overrides.fg_color.is_some(),
+                "bg-color" => self.overrides.bg_color.is_some(),
+                "hint-fg-color" => self.overrides.hint_fg_color.is_some(),
+                "hint-bg-color" => self.overrides.hint_bg_color.is_some(),
+                "underline-color" => self.overrides.underline_color.is_some(),
+                _ => false,
+              };
+              if !overridden {
+                raw_args.push(format!("--{}", name));
+                raw_args.push(value);
+              }
+            }
+          }
+          "select-fg-color" | "select-bg-color" | "multi-fg-color" | "multi-bg-color" | "tab-width" => {
+            raw_args.push(format!("--{}", name));
+            raw_args.push(value);
           }
           _ if name.starts_with("regexp") => {
-            args.push("--regexp".to_string());
-            args.push(shell_quote(&value.replace("\\\\", "\\")));
+            if !cli_exclusive_regexps {
+              raw_args.push("--regexp".to_string());
+              raw_args.push(value.replace("\\\\", "\\"));
+            }
           }
           _ => {}
         }
       }
     }
 
-    let active_pane_id = self.active_pane_id.as_mut().unwrap().clone();
+    // Apply direct CLI overrides (enables foot-like per-keybinding regex-launch!)
+    if let Some(ref style) = self.overrides.style {
+      raw_args.push("--style".to_string());
+      raw_args.push(style.clone());
+    }
+    if let Some(ref alphabet) = self.overrides.alphabet {
+      raw_args.push("--alphabet".to_string());
+      raw_args.push(alphabet.clone());
+    }
+    if let Some(ref position) = self.overrides.position {
+      raw_args.push("--position".to_string());
+      raw_args.push(position.clone());
+    }
+    if let Some(ref fg) = self.overrides.fg_color {
+      raw_args.push("--fg-color".to_string());
+      raw_args.push(fg.clone());
+    }
+    if let Some(ref bg) = self.overrides.bg_color {
+      raw_args.push("--bg-color".to_string());
+      raw_args.push(bg.clone());
+    }
+    if let Some(ref hfg) = self.overrides.hint_fg_color {
+      raw_args.push("--hint-fg-color".to_string());
+      raw_args.push(hfg.clone());
+    }
+    if let Some(ref hbg) = self.overrides.hint_bg_color {
+      raw_args.push("--hint-bg-color".to_string());
+      raw_args.push(hbg.clone());
+    }
+    if let Some(ref ul) = self.overrides.underline {
+      raw_args.push("--underline".to_string());
+      raw_args.push(ul.clone());
+    }
+    if let Some(ref ulc) = self.overrides.underline_color {
+      raw_args.push("--underline-color".to_string());
+      raw_args.push(ulc.clone());
+    }
+    if self.overrides.no_default_patterns {
+      raw_args.push("--no-default-patterns".to_string());
+    }
+    if self.overrides.no_initial_select {
+      raw_args.push("--no-initial-select".to_string());
+    }
+    if self.overrides.no_hint_bold {
+      raw_args.push("--no-hint-bold".to_string());
+    }
+    for re in &self.overrides.regexps {
+      raw_args.push("--regexp".to_string());
+      raw_args.push(re.clone());
+    }
+
+    if !raw_args.iter().any(|arg| arg == "--tab-width") {
+      if let Some(ref tabs) = self.active_pane_tabs {
+        if !tabs.is_empty() {
+          raw_args.push("--tab-positions".to_string());
+          raw_args.push(tabs.clone());
+        }
+      }
+    }
+
+    let active_pane_id = self.active_pane_id.as_ref().unwrap().clone();
     let height = self.active_pane_height.unwrap_or(i32::MAX);
 
-    // 1. Capture pane content synchronously before swap
+    // Capture pane content synchronously
     let mut capture_args = vec![
       "capture-pane".to_string(),
       "-t".to_string(),
-      active_pane_id.to_string(),
+      active_pane_id,
       "-p".to_string(),
       "-e".to_string(),
     ];
@@ -403,7 +578,7 @@ impl<'a> Swapper<'a> {
     let params: Vec<String> = [vec!["tmux".to_string()], capture_args].concat();
     let captured_text = self.executor.execute(params);
 
-    // 2. Trim trailing spaces and empty lines, and tail to height in Rust
+    // Trim trailing default-bg spaces and empty lines, and tail to height in Rust
     let mut captured_lines: Vec<String> = captured_text.split('\n').map(|line| trim_captured_line(line)).collect();
 
     while let Some(last_line) = captured_lines.last() {
@@ -422,13 +597,100 @@ impl<'a> Swapper<'a> {
     };
     let final_text = visible_lines.join("\n");
 
-    let captured_log_path = user_tmp_path("thumbs-captured", ".log");
+    let _ = std::fs::remove_file(&self.ready_path);
+    let _ = std::fs::remove_file(&self.tmp_last_path);
+    std::fs::write(&self.captured_log_path, final_text).unwrap();
+
+    self.prepared_args = Some(raw_args.clone());
+    raw_args
+  }
+
+  /// Fast path (tmux 3.2+): render thumbs inside a pixel-exact borderless `display-popup -E -B`
+  /// with direct `execvp` (no `/bin/sh`, no `new-window`, no `swap-pane`, no `resize-pane -Z`, no `wait-for`).
+  /// Returns `false` if popup mode is disabled or unsupported so the caller falls back to `swap-pane`.
+  pub fn run_popup(&mut self) -> bool {
+    let raw_args = self.prepare_thumbs_invocation();
+    if !self.use_popup {
+      return false;
+    }
+
+    let active_pane_id = self.active_pane_id.as_ref().unwrap().clone();
+    let expected_width = self.active_pane_width.unwrap().to_string();
+    let expected_height = self.active_pane_height.unwrap().to_string();
+    let thumbs_bin = format!("{}/target/release/thumbs", self.dir);
+
+    let mut cmd = vec![
+      "tmux".to_string(),
+      "display-popup".to_string(),
+      "-E".to_string(),
+      "-B".to_string(),
+      "-x".to_string(),
+      "P".to_string(),
+      "-y".to_string(),
+      "P".to_string(),
+      "-w".to_string(),
+      expected_width,
+      "-h".to_string(),
+      expected_height,
+      "-t".to_string(),
+      active_pane_id,
+      "--".to_string(),
+      thumbs_bin,
+      "--no-alt-screen".to_string(),
+      "-f".to_string(),
+      "%U:%H".to_string(),
+      "-t".to_string(),
+      self.tmp_last_path.clone(),
+      "--input".to_string(),
+      self.captured_log_path.clone(),
+    ];
+    cmd.extend(raw_args);
+
+    let (ok, _, stderr) = self.executor.execute_with_stderr(cmd);
+    // `display-popup -E` propagates `thumbs`'s exit code (1 when cancelled via Esc/Ctrl-c),
+    // with empty stderr. Only fall back to swap-pane when tmux itself failed to open the popup.
+    ok || stderr.is_empty()
+  }
+
+  pub fn execute_thumbs(&mut self) {
+    let raw_args = self.prepare_thumbs_invocation();
+    let mut args = Vec::with_capacity(raw_args.len());
+    let mut iter = raw_args.iter();
+    while let Some(arg) = iter.next() {
+      args.push(arg.clone());
+      let takes_value = matches!(
+        arg.as_str(),
+        "--underline"
+          | "--style"
+          | "--alphabet"
+          | "--position"
+          | "--fg-color"
+          | "--bg-color"
+          | "--alt-bg-color"
+          | "--dim-color"
+          | "--hint-bg-color"
+          | "--hint-fg-color"
+          | "--underline-color"
+          | "--select-fg-color"
+          | "--select-bg-color"
+          | "--multi-fg-color"
+          | "--multi-bg-color"
+          | "--tab-width"
+          | "--tab-positions"
+          | "--regexp"
+      );
+      if takes_value {
+        if let Some(val) = iter.next() {
+          args.push(shell_quote(val));
+        }
+      }
+    }
+
+    let active_pane_id = self.active_pane_id.as_mut().unwrap().clone();
     let stderr_log_path = user_tmp_path("thumbs-stderr", ".log");
-    let tmp_last_path = user_tmp_path("thumbs-last", "");
 
-    std::fs::write(&captured_log_path, final_text).unwrap();
-
-    // 3. Construct pane command that just reads from the pre-captured log
+    // Fallback swap-pane path: spawn thumbs immediately (no shell wait_loop!) so thumbs
+    // parses & matches in parallel with swap_panes(), then waits in-process on ready_path.
     let active_pane_zoomed = self.active_pane_zoomed.as_mut().unwrap().clone();
     let post_commands = if active_pane_zoomed {
       format!("\\; resize-pane -t {} -Z", active_pane_id)
@@ -436,33 +698,19 @@ impl<'a> Swapper<'a> {
       "".to_string()
     };
 
-    let target_window_id = self.active_window_id.as_ref().unwrap();
     let expected_height = self.active_pane_height.unwrap();
     let expected_width = self.active_pane_width.unwrap();
-    let wait_loop = format!(
-        "while true; do w=$(tmux display-message -p -t \"$TMUX_PANE\" '#{{window_id}}'); s=$(stty size); if [ \"$w\" = \"{target}\" ] && [ \"$s\" = \"{expected_h} {expected_w}\" ]; then break; fi; sleep 0.01; done",
-        target = target_window_id,
-        expected_h = expected_height,
-        expected_w = expected_width
-    );
-
-    if !args.iter().any(|arg| arg.starts_with("--tab-width")) {
-      if let Some(ref tabs) = self.active_pane_tabs {
-        if !tabs.is_empty() {
-          args.push("--tab-positions".to_string());
-          args.push(shell_quote(tabs));
-        }
-      }
-    }
 
     let pane_command = format!(
-        "{wait_loop}; ({dir}/target/release/thumbs -f '%U:%H' -t {tmp} --input {captured} {args}) 2>{stderr}; tmux swap-pane -t {active_pane_id} {post_commands} \\; wait-for -S {signal}",
-        wait_loop = wait_loop,
+        "{dir}/target/release/thumbs -f '%U:%H' -t {tmp} --input {captured} --ready-file {ready} --expected-size {expected_w}x{expected_h} {args} 2>{stderr}; exec tmux swap-pane -t {active_pane_id} {post_commands} \\; wait-for -S {signal}",
         active_pane_id = active_pane_id,
         post_commands = post_commands,
         dir = self.dir,
-        tmp = tmp_last_path,
-        captured = captured_log_path,
+        tmp = self.tmp_last_path,
+        captured = self.captured_log_path,
+        ready = self.ready_path,
+        expected_w = expected_width,
+        expected_h = expected_height,
         stderr = stderr_log_path,
         args = args.join(" "),
         signal = self.signal
@@ -485,17 +733,6 @@ impl<'a> Swapper<'a> {
     let thumbs_pane = self.executor.execute(params);
     let thumbs_pane_id = thumbs_pane.trim().to_string();
 
-    let mark_active_cmd = vec![
-      "tmux".to_string(),
-      "set-option".to_string(),
-      "-p".to_string(),
-      "-t".to_string(),
-      thumbs_pane_id.clone(),
-      "@thumbs-active".to_string(),
-      "1".to_string(),
-    ];
-    self.executor.execute(mark_active_cmd);
-
     self.thumbs_pane_id = Some(thumbs_pane_id);
   }
 
@@ -504,8 +741,16 @@ impl<'a> Swapper<'a> {
     let thumbs_pane_id = self.thumbs_pane_id.as_mut().unwrap().clone();
     let active_pane_zoomed = self.active_pane_zoomed.as_mut().unwrap().clone();
 
+    // Combine @thumbs-active mark + swap-pane (+ zoom restore) into ONE atomic tmux invocation
     let mut swap_command = vec![
       "tmux".to_string(),
+      "set-option".to_string(),
+      "-p".to_string(),
+      "-t".to_string(),
+      thumbs_pane_id.clone(),
+      "@thumbs-active".to_string(),
+      "1".to_string(),
+      ";".to_string(),
       "swap-pane".to_string(),
       "-d".to_string(),
       "-s".to_string(),
@@ -529,6 +774,9 @@ impl<'a> Swapper<'a> {
       .collect();
 
     self.executor.execute(params);
+
+    // Signal thumbs that the pane has been swapped & resized
+    let _ = std::fs::write(&self.ready_path, b"1");
   }
 
   pub fn wait_thumbs(&mut self) {
@@ -539,23 +787,26 @@ impl<'a> Swapper<'a> {
   }
 
   pub fn retrieve_content(&mut self) {
-    let tmp_last_path = user_tmp_path("thumbs-last", "");
-    let retrieve_command = vec!["cat".to_string(), tmp_last_path];
-
-    self.content = Some(self.executor.execute(retrieve_command));
+    let content = std::fs::read_to_string(&self.tmp_last_path)
+      .unwrap_or_default()
+      .trim_end()
+      .to_string();
+    self.content = Some(content);
   }
 
   pub fn destroy_content(&mut self) {
-    let tmp_last_path = user_tmp_path("thumbs-last", "");
-    let retrieve_command = vec!["rm".to_string(), tmp_last_path];
-
-    self.executor.execute(retrieve_command);
+    let _ = std::fs::remove_file(&self.tmp_last_path);
+    let _ = std::fs::remove_file(&self.captured_log_path);
+    let _ = std::fs::remove_file(&self.ready_path);
   }
 
   pub fn send_osc52(&mut self) {}
 
   pub fn execute_command(&mut self) {
     let content = self.content.clone().unwrap();
+    if content.is_empty() {
+      return;
+    }
     let items: Vec<&str> = content.split('\n').collect();
 
     if items.len() > 1 {
@@ -583,23 +834,6 @@ impl<'a> Swapper<'a> {
           let osc_seq = format!("\x1b]52;0;{}\x07", base64_text);
           let tmux_seq = format!("\x1bPtmux;{}\x1b\\", osc_seq.replace("\x1b", "\x1b\x1b"));
 
-          // FIXME: Review if this comment is still rellevant
-          //
-          // When the user selects a match:
-          // 1. The `rustbox` object created in the `viewbox` above is dropped.
-          // 2. During its `drop`, the `rustbox` object sends a CSI 1049 escape
-          //    sequence to tmux.
-          // 3. This escape sequence causes the `window_pane_alternate_off` function
-          //    in tmux to be called.
-          // 4. In `window_pane_alternate_off`, tmux sets the needs-redraw flag in the
-          //    pane.
-          // 5. If we print the OSC copy escape sequence before the redraw is completed,
-          //    tmux will *not* send the sequence to the host terminal. See the following
-          //    call chain in tmux: `input_dcs_dispatch` -> `screen_write_rawstring`
-          //    -> `tty_write` -> `tty_client_ready`. In this case, `tty_client_ready`
-          //    will return false, thus preventing the escape sequence from being sent.
-          //
-          // Therefore, for now we wait a little bit here for the redraw to finish.
           std::thread::sleep(std::time::Duration::from_millis(100));
 
           std::io::stdout().write_all(tmux_seq.as_bytes()).unwrap();
@@ -612,29 +846,6 @@ impl<'a> Swapper<'a> {
           self.command.clone()
         };
 
-        // The command we run has two arguments:
-        //  * The first arg is the (trimmed) text. This gets stored in a variable, in order to
-        //    preserve quoting and special characters.
-        //
-        //  * The second argument is the user's command, with the '{}' token replaced with an
-        //    unquoted reference to the variable containing the text.
-        //
-        // The reference is unquoted, unfortunately, because the token may already have been
-        // spliced into a string (e.g 'tmux display-message "Copied {}"'), and it's impossible (or
-        // at least exceedingly difficult) to determine the correct quoting level.
-        //
-        // The alternative of literally splicing the text into the command is bad and it causes all
-        // kinds of harmful escaping issues that the user cannot reasonable avoid.
-        //
-        // For example, imagine some pattern matched the text "foo;rm *" and the user's command was
-        // an innocuous "echo {}". With literal splicing, we would run the command "echo foo;rm *".
-        // That's BAD. Without splicing, instead we execute "echo ${THUMB}" which does mostly the
-        // right thing regardless the contents of the text. (At worst, bash will word-separate the
-        // unquoted variable; but it won't _execute_ those words in common scenarios).
-        //
-        // Ideally user commands would just use "${THUMB}" to begin with rather than having any
-        // sort of ad-hoc string splicing here at all, and then they could specify the quoting they
-        // want, but that would break backwards compatibility.
         self.execute_final_command(text.trim_end(), &execute_command);
       }
     }
@@ -752,7 +963,6 @@ mod tests {
   fn swap_panes() {
     let last_command_outputs = vec![
       "".to_string(),
-      "".to_string(),
       "%100".to_string(),
       "/tmp/some_path\n".to_string(),
       "".to_string(),
@@ -771,10 +981,160 @@ mod tests {
     swapper.capture_active_pane();
     swapper.execute_thumbs();
     swapper.swap_panes();
+    swapper.destroy_content();
 
-    let expectation = vec!["tmux", "swap-pane", "-d", "-s", "%98", "-t", "%100"];
+    let expectation = vec![
+      "tmux",
+      "set-option",
+      "-p",
+      "-t",
+      "%100",
+      "@thumbs-active",
+      "1",
+      ";",
+      "swap-pane",
+      "-d",
+      "-s",
+      "%98",
+      "-t",
+      "%100",
+    ];
 
     assert_eq!(executor.last_executed().unwrap(), expectation);
+  }
+
+  #[test]
+  fn run_popup_command() {
+    let last_command_outputs = vec![
+      "".to_string(),
+      "/tmp/some_path\n".to_string(),
+      "@thumbs-style foot".to_string(),
+      "%98:0:24::0::active:@0:120".to_string(),
+    ];
+    let mut executor = TestShell::new(last_command_outputs);
+    let mut swapper = Swapper::new(
+      Box::new(&mut executor),
+      "/opt/thumbs".to_string(),
+      "".to_string(),
+      "".to_string(),
+      "".to_string(),
+      false,
+    );
+
+    swapper.capture_active_pane();
+    assert!(swapper.run_popup());
+    swapper.destroy_content();
+
+    let cmd = executor.last_executed().unwrap();
+    assert_eq!(
+      &cmd[..17],
+      &[
+        "tmux",
+        "display-popup",
+        "-E",
+        "-B",
+        "-x",
+        "P",
+        "-y",
+        "P",
+        "-w",
+        "120",
+        "-h",
+        "24",
+        "-t",
+        "%98",
+        "--",
+        "/opt/thumbs/target/release/thumbs",
+        "--no-alt-screen",
+      ]
+    );
+    assert!(cmd.contains(&"--style".to_string()));
+    assert!(cmd.contains(&"foot".to_string()));
+  }
+
+  struct FailingPopupShell {
+    outputs: Vec<String>,
+    popup_ok: bool,
+    popup_stderr: String,
+    executed: Option<Vec<String>>,
+  }
+
+  impl Executor for FailingPopupShell {
+    fn execute(&mut self, args: Vec<String>) -> String {
+      self.executed = Some(args);
+      self.outputs.pop().unwrap()
+    }
+
+    fn execute_with_stderr(&mut self, args: Vec<String>) -> (bool, String, String) {
+      let is_popup = args.get(1).map(|s| s.as_str()) == Some("display-popup");
+      let out = self.execute(args);
+      if is_popup {
+        (self.popup_ok, out, self.popup_stderr.clone())
+      } else {
+        (true, out, String::new())
+      }
+    }
+
+    fn last_executed(&self) -> Option<Vec<String>> {
+      self.executed.clone()
+    }
+  }
+
+  #[test]
+  fn popup_cancel_does_not_fallback_to_swap_pane() {
+    // When user presses Esc inside popup, thumbs exits 1 -> display-popup exits 1 with empty stderr.
+    let mut executor = FailingPopupShell {
+      outputs: vec![
+        "".to_string(),
+        "/tmp/some_path\n".to_string(),
+        "".to_string(),
+        "%98:0:24::0::active:@0:120".to_string(),
+      ],
+      popup_ok: false,
+      popup_stderr: String::new(),
+      executed: None,
+    };
+    let mut swapper = Swapper::new(
+      Box::new(&mut executor),
+      "/opt/thumbs".to_string(),
+      "".to_string(),
+      "".to_string(),
+      "".to_string(),
+      false,
+    );
+    swapper.capture_active_pane();
+    assert!(
+      swapper.run_popup(),
+      "Cancel exit(1) with empty stderr must NOT trigger swap-pane fallback"
+    );
+    swapper.destroy_content();
+
+    // When tmux itself rejects display-popup (e.g. old tmux without -B), stderr is non-empty -> fallback!
+    let mut executor_err = FailingPopupShell {
+      outputs: vec![
+        "".to_string(),
+        "/tmp/some_path\n".to_string(),
+        "".to_string(),
+        "%98:0:24::0::active:@0:120".to_string(),
+      ],
+      popup_ok: false,
+      popup_stderr: "unknown flag -B".to_string(),
+      executed: None,
+    };
+    let mut swapper_err = Swapper::new(
+      Box::new(&mut executor_err),
+      "/opt/thumbs".to_string(),
+      "".to_string(),
+      "".to_string(),
+      "".to_string(),
+      false,
+    );
+    swapper_err.capture_active_pane();
+    assert!(
+      !swapper_err.run_popup(),
+      "Popup launch error must fall back to swap-pane"
+    );
+    swapper_err.destroy_content();
   }
 
   #[test]
@@ -810,16 +1170,10 @@ mod tests {
 
     let expectation = vec![
       "bash",
-      // The actual shell command:
       "-c",
       "export THUMB=\"$1\"; eval \"$2\"",
-      // $0: The non-existent program name.
       "--",
-      // $1: The value assigned to THUMB above.
-      //     Not interpreted as a shell expression!
       "foobar;rm *",
-      // $2: The user script, with {} replaced with ${THUMB},
-      //     and will be eval'd with THUMB in scope.
       "echo \"%99 ${THUMB}\"",
     ];
 
@@ -910,6 +1264,95 @@ fn app_args() -> clap::ArgMatches {
         .short('o')
         .action(ArgAction::SetTrue),
     )
+    .arg(
+      Arg::new("style")
+        .help("UI style preset override (default, foot)")
+        .long("style")
+        .num_args(1),
+    )
+    .arg(
+      Arg::new("alphabet")
+        .help("Alphabet override")
+        .long("alphabet")
+        .short('a')
+        .num_args(1),
+    )
+    .arg(
+      Arg::new("position")
+        .help("Hint position override")
+        .long("position")
+        .short('p')
+        .num_args(1),
+    )
+    .arg(
+      Arg::new("fg_color")
+        .help("Match foreground color override (or 'preserve')")
+        .long("fg-color")
+        .num_args(1),
+    )
+    .arg(
+      Arg::new("bg_color")
+        .help("Match background color override")
+        .long("bg-color")
+        .num_args(1),
+    )
+    .arg(
+      Arg::new("hint_fg_color")
+        .help("Hint foreground color override")
+        .long("hint-fg-color")
+        .num_args(1),
+    )
+    .arg(
+      Arg::new("hint_bg_color")
+        .help("Hint background color override")
+        .long("hint-bg-color")
+        .num_args(1),
+    )
+    .arg(
+      Arg::new("underline")
+        .help("Underline matched text (single, double, curly, dotted, dashed)")
+        .long("underline")
+        .num_args(0..=1)
+        .default_missing_value("single"),
+    )
+    .arg(
+      Arg::new("underline_color")
+        .help("Underline color override (SGR 58)")
+        .long("underline-color")
+        .num_args(1),
+    )
+    .arg(
+      Arg::new("no_default_patterns")
+        .help("Disable built-in patterns and match only custom --regexp patterns")
+        .long("no-default-patterns")
+        .action(ArgAction::SetTrue),
+    )
+    .arg(
+      Arg::new("no_initial_select")
+        .help("Only highlight selection after pressing arrow/Tab keys")
+        .long("no-initial-select")
+        .action(ArgAction::SetTrue),
+    )
+    .arg(
+      Arg::new("no_hint_bold")
+        .help("Disable bold styling on hint jump labels")
+        .long("no-hint-bold")
+        .action(ArgAction::SetTrue),
+    )
+    .arg(
+      Arg::new("no_popup")
+        .help("Use legacy swap-pane mode instead of borderless display-popup overlay")
+        .long("no-popup")
+        .action(ArgAction::SetTrue),
+    )
+    .arg(
+      Arg::new("regexp")
+        .help("Extra regexp pattern(s) to match")
+        .long("regexp")
+        .short('x')
+        .num_args(1..)
+        .action(ArgAction::Append),
+    )
     .get_matches()
 }
 
@@ -925,22 +1368,48 @@ fn main() -> std::io::Result<()> {
     panic!("Invalid tmux-thumbs execution. Are you trying to execute tmux-thumbs directly?")
   }
 
+  let overrides = CliOverrides {
+    command_set: args.value_source("command") == Some(ValueSource::CommandLine),
+    upcase_command_set: args.value_source("upcase_command") == Some(ValueSource::CommandLine),
+    multi_command_set: args.value_source("multi_command") == Some(ValueSource::CommandLine),
+    style: args.get_one::<String>("style").cloned(),
+    alphabet: args.get_one::<String>("alphabet").cloned(),
+    position: args.get_one::<String>("position").cloned(),
+    fg_color: args.get_one::<String>("fg_color").cloned(),
+    bg_color: args.get_one::<String>("bg_color").cloned(),
+    hint_fg_color: args.get_one::<String>("hint_fg_color").cloned(),
+    hint_bg_color: args.get_one::<String>("hint_bg_color").cloned(),
+    underline: args.get_one::<String>("underline").cloned(),
+    underline_color: args.get_one::<String>("underline_color").cloned(),
+    no_default_patterns: args.get_flag("no_default_patterns"),
+    no_initial_select: args.get_flag("no_initial_select"),
+    no_hint_bold: args.get_flag("no_hint_bold"),
+    no_popup: args.get_flag("no_popup"),
+    regexps: args
+      .get_many::<String>("regexp")
+      .map(|items| items.cloned().collect())
+      .unwrap_or_default(),
+  };
+
   let mut executor = RealShell::new();
-  let mut swapper = Swapper::new(
+  let mut swapper = Swapper::new_with_overrides(
     Box::new(&mut executor),
     dir.to_string(),
     command.to_string(),
     upcase_command.to_string(),
     multi_command.to_string(),
     osc52,
+    overrides,
   );
 
   if !swapper.capture_active_pane() {
     return Ok(());
   }
-  swapper.execute_thumbs();
-  swapper.swap_panes();
-  swapper.wait_thumbs();
+  if !swapper.run_popup() {
+    swapper.execute_thumbs();
+    swapper.swap_panes();
+    swapper.wait_thumbs();
+  }
   swapper.retrieve_content();
   swapper.destroy_content();
   swapper.execute_command();
