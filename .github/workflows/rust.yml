@@ -14,14 +14,14 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - name: Install Tarpaulin
-      uses: actions-rs/install@v0.1
-      with:
-        crate: cargo-tarpaulin
-        version: 0.18.0
-        use-tool-cache: true
-
     - uses: actions/checkout@v4
+
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt
+
+    - name: Install Tarpaulin
+      uses: taiki-e/install-action@cargo-tarpaulin
 
     - name: Format
       run: cargo fmt --all -- --check
@@ -47,6 +47,8 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
+    - uses: dtolnay/rust-toolchain@stable
+
     - name: Build
       run: cargo build --release
 
@@ -62,10 +64,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
-    - name: Install dependencies
-      run:  |
-        sudo apt update -y
-        sudo apt-get install -y curl gnupg ca-certificates git gcc-multilib g++-multilib cmake libssl-dev pkg-config python3
+    - uses: dtolnay/rust-toolchain@stable
 
     - name: Build
       run: cargo build --release
